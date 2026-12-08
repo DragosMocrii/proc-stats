@@ -2,7 +2,7 @@
 
 A Claude Code mod that pins a status line with the session's own resource use, and opens a task-manager pane of it on `/proc-stats`:
 
-![Claude starts a dev server, a test watcher and a detached tunnel; /proc-stats shows them in a tree with live charts, details, collapsing and sorting, and /proc-stats report summarizes the session](docs/demo.gif)
+![Claude starts a dev server, a test watcher and a tunnel; /proc-stats shows them in a tree with live charts, details, collapsing and sorting, and /proc-stats report summarizes the session](docs/demo.gif)
 
 ```
 mem 484MB · peak 530MB · cpu 2.4% · up 12m 4s

@@ -113,8 +113,8 @@ func click(emu *vt.SafeEmulator, label string) error {
 	return nil
 }
 
-const prompt = "Start the dev server and the test watcher in the background (`npm run dev`, `npm test -- --watch`), " +
-	"then the tunnel detached: `setsid nohup npm run tunnel >/dev/null 2>&1 &`. Nothing else."
+const prompt = "Start the dev server, the test watcher and the tunnel in the background " +
+	"(`npm run dev`, `npm test -- --watch`, `npm run tunnel`). Nothing else."
 
 var script = []step{
 	{wait: 5 * time.Second, text: prompt},
