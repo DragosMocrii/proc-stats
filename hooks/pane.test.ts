@@ -238,7 +238,7 @@ const session = async ($: Engine, on: On) => {
     return { value: undefined }
   })
   // The ring moves wherever the pane asks.
-  on('ui.focus', () => ({}))
+  on('ui.focus', { plugin: '*' }, () => ({}))
   const ui = await $.ui.mount({
     plugin: 'proc-stats',
     surface: 'terminal',

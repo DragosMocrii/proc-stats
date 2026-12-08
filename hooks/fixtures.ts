@@ -1,5 +1,7 @@
 // Shared test data: a process, and Claude Code's own figures.
 
+import type { AgentInfo } from 'claude-code'
+
 import type { Proc, ProcFiles } from './stats'
 
 export const MB = 1024
@@ -46,3 +48,17 @@ export const procFilesRun = (argv: readonly string[]) =>
 
 // Claude Code refuses a mod's $.fs.read of /proc/<pid> (and /proc/self) for processes it did not start.
 export const isUnheldProcPath = (path: string) => /^\/proc\/(\d+|self|thread-self)\//.test(path)
+
+// One running agent as $.agent.list gives it: what a test names, the rest filled in.
+export const agentInfo = (fields: Pick<AgentInfo, 'id' | 'type' | 'description'> & Partial<AgentInfo>): AgentInfo => ({
+  status: 'running',
+  kind: 'local_agent',
+  taskStatus: 'running',
+  label: fields.description,
+  startTime: 0,
+  cwd: '/',
+  tokenCount: 0,
+  tokenSamples: [],
+  hasRow: false,
+  ...fields,
+})

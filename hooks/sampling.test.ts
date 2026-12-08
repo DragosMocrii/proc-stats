@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 import type { Reading } from '../types'
-import { isUnheldProcPath, procDump, procFilesRun } from './fixtures'
+import { agentInfo, isUnheldProcPath, procDump, procFilesRun } from './fixtures'
 
 type On = Parameters<TestBody>[1]
 
@@ -40,7 +40,7 @@ const startSession = (on: On, os: 'Linux' | 'Darwin', answer: (argv: string, mar
   on('env.set', (_$, e) => {
     if (isEnvRefused) throw new Error('refused')
     marks.push(`${e.name}=${e.value}`)
-    return { value: undefined }
+    return { value: {} }
   })
   const readings: Reading[] = []
   on('state.set', { plugin: 'proc-stats', key: 'reading' } as const, (_$, e, next) => {
@@ -188,7 +188,7 @@ test('macOS: one ps eww over the new processes finds the marked ones', async ($,
 
 const AGENTS = { plugin: 'proc-stats', key: 'agents' } as const
 const IS_OPEN = { plugin: 'proc-stats', key: 'isOpen' } as const
-const LISTED = [{ id: 'a1', type: 'Explore', description: 'Find the tests', status: 'running' as const }]
+const LISTED = [agentInfo({ id: 'a1', type: 'Explore', description: 'Find the tests' })]
 
 // Each agents write the plugin makes.
 const watchAgents = (on: On) => {

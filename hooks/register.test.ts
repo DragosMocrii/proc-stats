@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { Engine, TestBody } from 'claude-code/testing'
 
 import type { OriginCall } from '../types'
+import { agentInfo } from './fixtures'
 
 const ORIGINS = { plugin: 'proc-stats', key: 'origins' } as const
 
@@ -75,7 +76,10 @@ test('a PreToolUse rewrite: the recorded command is the one the check saw', asyn
 test('a check passes on unchanged, and a check of another call changes nothing', async ($, on) => {
   on('clock.now', () => ({ value: 1_000 }))
   const recorded = watchCalls(on)
-  on('tool.check', () => ({ decision: 'ask', reason: 'core' }))
+  // The call's own check passes, so the call runs; the checks it makes are answered beneath the plugin.
+  on('tool.check', (_$, e) =>
+    (e.input as { command?: unknown }).command === 'tail -f log' ? { decision: 'allow' } : { decision: 'ask', reason: 'core' },
+  )
   const answers: unknown[] = []
   on('tool.call', { tool: 'Monitor' }, async (_h, e) => {
     answers.push(await $.tool.check({ tool: 'Monitor', input: { command: 'other' }, tool_use_id: 'toolu_x' }))
@@ -99,7 +103,7 @@ test('a Monitor call is recorded with tool Monitor', async ($, on) => {
 test('a subagent call is recorded with its type and task; an unlisted agent as agent', async ($, on) => {
   on('clock.now', () => ({ value: 1_000 }))
   const recorded = watchCalls(on)
-  on('agent.list', () => ({ value: [{ id: 'a1', type: 'Explore', description: 'Find the tests', status: 'running' as const }] }))
+  on('agent.list', () => ({ value: [agentInfo({ id: 'a1', type: 'Explore', description: 'Find the tests' })] }))
   on('tool.call', { tool: 'Bash' }, () => ({ result: 'ok' }))
   await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' } as never)
   await $.tool.call({ tool: 'Bash', command: 'pwd', agentId: 'gone' } as never)

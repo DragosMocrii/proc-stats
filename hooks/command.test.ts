@@ -1,6 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
+import { agentInfo } from './fixtures'
+
 type On = Parameters<TestBody>[1]
 
 // `/proc-stats <args>` typed at the prompt.
@@ -81,7 +83,7 @@ test('/proc-stats alone still opens the pane', async ($, on) => {
 
 test('/proc-stats writes the agents listing as it opens the pane', async ($, on) => {
   watchOpen(on)
-  on('agent.list', () => ({ value: [{ id: 'a1', type: 'Explore', description: 'Find the tests', status: 'running' as const }] }))
+  on('agent.list', () => ({ value: [agentInfo({ id: 'a1', type: 'Explore', description: 'Find the tests' })] }))
   const writes: unknown[] = []
   on('state.set', { plugin: 'proc-stats', key: 'agents' } as const, (_$, e, next) => {
     writes.push(e.value)
