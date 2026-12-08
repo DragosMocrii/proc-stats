@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 import type { Reading } from '../types'
+import { isUnheldProcPath, procDump, procFilesRun } from './fixtures'
 
 type On = Parameters<TestBody>[1]
 
@@ -9,8 +10,22 @@ const NOW = 100_000_000
 const START = { cwd: '/', surface: null, isInteractive: true }
 const ran = (stdout: string) => ({ value: { stdout, stderr: '', exitCode: 0, isStdoutTruncated: false, isStderrTruncated: false } })
 
+// Linux /proc as the grep prints it: each pid in `procs.parents` with its parent, 1 MB (peak 2 MB),
+// 1 s of CPU, started 10 s ago; any other pid has ended.
+const procFilesOf = (parents: Record<number, number>) => (pid: number) =>
+  parents[pid] === undefined
+    ? undefined
+    : {
+        stat: `${pid} (x) S ${parents[pid]} 0 0 0 0 0 0 0 0 0 50 50 0 0 0 0 0 0 99000 0 0\n`,
+        status: 'VmRSS:\t1024 kB\nVmHWM:\t2048 kB\n',
+        cmdline: `cmd${pid}\0--flag\0`,
+      }
+
 // A session on `os` under a mocked clock at NOW: the mark it sets (or the refusal), and each reading it
-// writes. `answer` gives the output of each other command, by its argv joined with spaces.
+// writes. `answer` gives the output of each other command, by its argv joined with spaces; the grep
+// of /proc answers from `procs.parents` (Claude Code, 10, alone by default) and records its pids
+// in `procs.asked`. $.fs.read of /proc/<pid> is refused, as Claude Code refuses it, and each path
+// read is in `reads`.
 const startSession = (on: On, os: 'Linux' | 'Darwin', answer: (argv: string, marks: string[]) => string, isEnvRefused = false) => {
   const statuses: unknown[] = []
   const clock = mock.clock(on, { now: NOW })
@@ -32,64 +47,70 @@ const startSession = (on: On, os: 'Linux' | 'Darwin', answer: (argv: string, mar
     readings.push(e.value as Reading)
     return next(e)
   })
+  const procs = { parents: { 10: 1 } as Record<number, number>, asked: [] as number[][] }
+  const reads: string[] = []
+  on('fs.read', (_$, e) => {
+    reads.push(e.path)
+    if (isUnheldProcPath(e.path)) throw new Error(`proc-stats: $.fs.read(${e.path}) failed: UNHELD`)
+    throw new Error(`ENOENT: ${e.path}`)
+  })
   on('process.run', (_$, e) => {
+    const run = procFilesRun(e.argv)
+    if (run) {
+      procs.asked.push(run.pids)
+      return ran(procDump('1000.00 0', run.pids, procFilesOf(procs.parents)))
+    }
     const argv = e.argv.join(' ')
     if (argv === 'uname -s') return ran(`${os}\n`)
     if (argv === 'sh -c echo $PPID') return ran('10\n')
     return ran(answer(argv, marks))
   })
 
-  return { clock, marks, readings, statuses }
+  return { clock, marks, readings, statuses, procs, reads }
 }
 
-// Linux /proc files: each pid with its parent, 1 MB, started 10 s ago; `environs` by pid (others unreadable).
-const procFiles = (on: On, parents: Record<number, number>, environs: Record<number, (mark: string) => string>, marks: string[], reads: string[]) =>
-  on('fs.read', (_$, e) => {
-    reads.push(e.path)
-    const [, , pidText, file] = e.path.split('/')
-    const pid = Number(pidText)
-    if (e.path === '/proc/uptime') return { value: '1000.00 0' }
-    if (file === 'status') return { value: 'VmRSS:\t1024 kB\nVmHWM:\t2048 kB\n' }
-    if (file === 'stat') return { value: `${pid} (x) S ${parents[pid] ?? 1} 0 0 0 0 0 0 0 0 0 50 50 0 0 0 0 0 0 99000 0 0` }
-    if (file === 'cmdline') return { value: `cmd${pid}\0` }
-    const environ = environs[pid]
-    if (file === 'environ' && environ) return { value: environ(marks[0] ?? '') }
-    throw new Error(`ENOENT: ${e.path}`)
-  })
-
-test('Linux: the session is marked, and a process carrying the mark outside Claude Code is detached', async ($, on) => {
-  // 11 runs under Claude Code (10); 40 and its child 42 carry the mark; 41 does not; 50 cannot be read;
-  // 1 started before the session.
-  const { clock, marks, readings } = startSession(on, 'Linux', () =>
-    '99\n  1 0 1-00:00:00\n 10 1 05:00\n 11 10 00:00\n 40 1 00:00\n 41 1 00:00\n 42 40 00:00\n 50 1 00:00\n 99 10 00:00\n',
-  )
-  const reads: string[] = []
-  procFiles(on, { 10: 1, 11: 10, 40: 1, 41: 1, 42: 40 }, { 40: mark => `A=1\0${mark}\0`, 41: () => 'A=1\0', 42: mark => `${mark}\0` }, marks, reads)
+test('Linux: Claude Code and its children come from one grep, none through $.fs.read; detached processes are off', async ($, on) => {
+  // 11 and its child 12 run under Claude Code (10); 13 ends before its files are read; 40 runs outside.
+  const { clock, readings, statuses, procs, reads } = startSession(on, 'Linux', () => '99\n  1 0\n 10 1\n 11 10\n 12 11\n 13 10\n 40 1\n 99 10\n')
+  procs.parents = { 10: 1, 11: 10, 12: 11, 40: 1 }
   await $.session.start(START)
   await clock.settle()
   await clock.advance(1000)
-  expect(marks.length).toBe(1)
-  expect(marks[0]).toMatch(/^PROC_STATS_SESSION=[0-9a-f-]{36}$/)
   const snapshot = readings.at(-1)?.snapshot
-  expect(snapshot?.children?.map(row => [row.pid, row.depth, row.detached ?? false])).toEqual([
-    [11, 0, false],
-    [40, 0, true],
-    [42, 1, true],
+  expect(snapshot?.engine).toMatchObject({ rssKb: 1024, peakKb: 2048, uptimeSeconds: 10 })
+  expect(snapshot?.children?.map(row => [row.pid, row.depth, row.command, row.rssKb, row.detached ?? false])).toEqual([
+    [11, 0, 'cmd11 --flag', 1024, false],
+    [12, 1, 'cmd12 --flag', 1024, false],
   ])
-  expect([snapshot?.childCount, snapshot?.detachedCount, snapshot?.detachedOff]).toEqual([3, 2, undefined])
-  // Two readings, and each environment read once.
+  expect([snapshot?.childCount, snapshot?.detachedCount]).toEqual([2, 0])
+  expect(snapshot?.detachedOff).toBe("Detached processes are not tracked on Linux: finding them means reading other processes' environments, which Claude Code now restricts.")
   expect(readings.length).toBe(2)
-  expect(reads.filter(path => path.endsWith('/environ')).sort()).toEqual([
-    '/proc/40/environ',
-    '/proc/41/environ',
-    '/proc/42/environ',
-    '/proc/50/environ',
-  ])
+  expect(procs.asked.at(-1)?.toSorted((a, b) => a - b)).toEqual([10, 11, 12, 13])
+  expect(reads.filter(isUnheldProcPath)).toEqual([])
+  expect(statuses.at(-1)).toMatchObject({ text: expect.stringContaining('mem') })
+})
+
+test('Linux: when Claude Code cannot be read, the status line says why', async ($, on) => {
+  const { clock, readings, statuses, procs } = startSession(on, 'Linux', () => '99\n 10 1\n')
+  procs.parents = {}
+  await $.session.start(START)
+  await clock.settle()
+  expect(readings.at(-1)?.error).toBe('cannot read process 10 on linux: /proc/10 could not be read')
+  expect(statuses.at(-1)).toEqual({ text: 'proc-stats: cannot read process 10 on linux: /proc/10 could not be read' })
+})
+
+test('Linux: without the process table, Claude Code is still read alone', async ($, on) => {
+  const { clock, readings, procs } = startSession(on, 'Linux', () => {
+    throw new Error('ps failed')
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(readings.at(-1)?.snapshot?.engine).toMatchObject({ rssKb: 1024 })
+  expect(procs.asked.at(-1)).toEqual([10])
 })
 
 test('a reload keeps the session mark it made', async ($, on) => {
-  const { clock, marks } = startSession(on, 'Linux', () => '99\n 10 1 05:00\n')
-  procFiles(on, { 10: 1 }, {}, [], [])
+  const { clock, marks } = startSession(on, 'Linux', () => '99\n 10 1\n')
   const stored: unknown[] = []
   on('state.set', { plugin: 'proc-stats', key: 'session' } as const, (_$, e, next) => {
     stored.push(e.value)
@@ -105,16 +126,24 @@ test('a reload keeps the session mark it made', async ($, on) => {
   for (const value of stored) expect((value as { startMs: number }).startMs).toBe(NOW)
 })
 
-test('the session mark could not be set: no detached processes, and the reading says why', async ($, on) => {
-  const { clock, readings } = startSession(on, 'Linux', () => '99\n 10 1 05:00\n 40 1 00:00\n', true)
-  const reads: string[] = []
-  procFiles(on, { 10: 1, 40: 1 }, {}, [], reads)
+test('macOS: the session mark could not be set: no detached processes, and the reading says why', async ($, on) => {
+  const scans: string[] = []
+  const { clock, readings } = startSession(
+    on,
+    'Darwin',
+    argv => {
+      if (argv.startsWith('ps eww')) scans.push(argv)
+      return '99\n 10 1 1024 0:01.00 05:00 claude\n 40 1 2048 0:00.50 00:00 node server.js\n 99 10 100 0:00.00 00:00 ps\n'
+    },
+    true,
+  )
   await $.session.start(START)
   await clock.settle()
+  await clock.advance(12_000)
   const snapshot = readings.at(-1)?.snapshot
   expect(snapshot?.detachedOff).toBe('Detached processes are not tracked: the session mark could not be set.')
   expect(snapshot?.detachedCount).toBe(0)
-  expect(reads.some(path => path.endsWith('/environ'))).toBe(false)
+  expect(scans).toEqual([])
 })
 
 test('macOS: a pid left out of the scan stays unread and is scanned again', async ($, on) => {
@@ -173,8 +202,7 @@ const watchAgents = (on: On) => {
 }
 
 test('agents are kept while the pane is open, written only when they change', async ($, on) => {
-  const { clock } = startSession(on, 'Linux', () => '99\n 10 1 05:00\n')
-  procFiles(on, { 10: 1 }, {}, [], [])
+  const { clock } = startSession(on, 'Linux', () => '99\n 10 1\n')
   on('state.get', IS_OPEN, () => ({ value: { value: true, version: 1 } }))
   let lists = 0
   on('agent.list', () => {
@@ -190,8 +218,7 @@ test('agents are kept while the pane is open, written only when they change', as
 })
 
 test('agents are not fetched while the pane is closed', async ($, on) => {
-  const { clock } = startSession(on, 'Linux', () => '99\n 10 1 05:00\n')
-  procFiles(on, { 10: 1 }, {}, [], [])
+  const { clock } = startSession(on, 'Linux', () => '99\n 10 1\n')
   let lists = 0
   on('agent.list', () => {
     lists++
@@ -206,8 +233,7 @@ test('agents are not fetched while the pane is closed', async ($, on) => {
 })
 
 test('a failing agent listing keeps the agents, and the readings and status line still go out', async ($, on) => {
-  const { clock, readings, statuses } = startSession(on, 'Linux', () => '99\n 10 1 05:00\n')
-  procFiles(on, { 10: 1 }, {}, [], [])
+  const { clock, readings, statuses } = startSession(on, 'Linux', () => '99\n 10 1\n')
   on('state.get', IS_OPEN, () => ({ value: { value: true, version: 1 } }))
   on('agent.list', () => {
     throw new Error('unavailable')
@@ -224,8 +250,7 @@ test('a failing agent listing keeps the agents, and the readings and status line
 const MODELS = { plugin: 'proc-stats', key: 'models' } as const
 
 test('models of agents the listing no longer names are dropped while the pane is open; the main conversation stays', async ($, on) => {
-  const { clock } = startSession(on, 'Linux', () => '99\n 10 1 05:00\n')
-  procFiles(on, { 10: 1 }, {}, [], [])
+  const { clock } = startSession(on, 'Linux', () => '99\n 10 1\n')
   on('state.get', IS_OPEN, () => ({ value: { value: true, version: 1 } }))
   on('agent.list', () => ({ value: LISTED }))
   const use = { model: 'claude-opus-5-5' }

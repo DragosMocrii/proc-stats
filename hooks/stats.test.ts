@@ -5,11 +5,13 @@ import {
   parseCmdline,
   parseMacFields,
   parsePowerShell,
+  parseProcFiles,
   parseProcStat,
   parseProcStatus,
   parsePsTable,
   parsePsTime,
   powerShellSample,
+  procFilesArgv,
   toRow,
   windowsProc,
 } from './stats'
@@ -93,4 +95,40 @@ test('Windows: PowerShell sample, a command with spaces', () => {
     },
   ])
   expect(powerShellSample(42)).toContain('Get-Process -Id 42')
+})
+
+test('Linux: one grep reads Claude Code and its children, never an environment', () => {
+  expect(procFilesArgv([10, 11])).toEqual([
+    'grep', '-a', '-s', '-H', '', '/proc/uptime',
+    '/proc/10/stat', '/proc/10/status', '/proc/10/cmdline',
+    '/proc/11/stat', '/proc/11/status', '/proc/11/cmdline',
+  ])
+})
+
+test('Linux: the grep of /proc, by pid; an unread file is missing, a cut last pid dropped', () => {
+  const out = [
+    '/proc/uptime:1000.00 0',
+    '/proc/10/stat:10 (claude) S 1 0',
+    '/proc/10/status:VmRSS:\t1 kB',
+    '/proc/10/status:VmHWM:\t2 kB',
+    '/proc/10/cmdline:claude\0--resume\0x\0',
+    // 11 ended between the table and the grep: nothing. 12 is a zombie: no command line.
+    '/proc/12/stat:12 (z) Z 1 0',
+    '/proc/12/status:State:\tZ',
+    // A command line holding a newline and what looks like another file's line stays its own.
+    '/proc/13/stat:13 (sh) S 1 0',
+    '/proc/13/status:VmRSS:\t2 kB',
+    '/proc/13/cmdline:echo\0a',
+    '/proc/13/cmdline:/proc/10/stat: b\0',
+    '',
+  ].join('\n')
+  const { uptime, byPid } = parseProcFiles(out, false)
+  expect(uptime).toBe('1000.00 0')
+  expect(byPid.get(10)).toEqual({ stat: '10 (claude) S 1 0\n', status: 'VmRSS:\t1 kB\nVmHWM:\t2 kB\n', cmdline: 'claude --resume x' })
+  expect(byPid.has(11)).toBe(false)
+  expect(byPid.get(12)).toEqual({ stat: '12 (z) Z 1 0\n', status: 'State:\tZ\n' })
+  expect(byPid.get(13)?.cmdline).toBe('echo a\n/proc/10/stat: b')
+  expect(parseProcFiles(out, true).byPid.has(13)).toBe(false)
+  expect(parseProcFiles(out, true).byPid.has(10)).toBe(true)
+  expect(parseProcFiles('', false)).toEqual({ uptime: '', byPid: new Map() })
 })

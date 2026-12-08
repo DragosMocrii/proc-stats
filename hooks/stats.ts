@@ -44,6 +44,58 @@ export const parseProcStat = (stat: string, systemUptime: string) => {
 // Linux: /proc/<pid>/cmdline is NUL-separated; empty for a zombie.
 export const parseCmdline = (text: string) => text.split('\0').filter(Boolean).join(' ')
 
+// Linux: Claude Code refuses a mod's `$.fs.read` of /proc/<pid> for any process the mod did not start
+// (UNHELD), so one grep prints them, as ps reads them: /proc/uptime, then each pid's stat, status and
+// cmdline, every line led by its file's path and a colon. A file that cannot be read prints nothing.
+// Never a process's environment.
+export const procFilesArgv = (pids: number[]) => [
+  'grep',
+  '-a',
+  '-s',
+  '-H',
+  '',
+  '/proc/uptime',
+  ...pids.flatMap(pid => [`/proc/${pid}/stat`, `/proc/${pid}/status`, `/proc/${pid}/cmdline`]),
+]
+
+export type ProcFiles = { stat?: string; status?: string; cmdline?: string }
+
+const PROC_LINE = /^\/proc\/(?:uptime|(\d+)\/(stat|status|cmdline)):(.*)$/
+
+// What procFilesArgv printed: /proc/uptime ('' when unread) and each pid's files that could be read,
+// the command line's NULs as spaces. Output that was cut drops the last pid printed, whose files may be cut.
+export const parseProcFiles = (stdout: string, isTruncated: boolean) => {
+  const uptime: string[] = []
+  let lastPid: number | undefined
+  const lines = new Map<number, Record<string, string[]>>()
+  for (const line of stdout.split('\n')) {
+    const match = PROC_LINE.exec(line)
+    if (!match) continue
+    const [, pidText, file, text = ''] = match
+    if (pidText === undefined || file === undefined) {
+      uptime.push(text)
+      continue
+    }
+    const pid = Number(pidText)
+    lastPid = pid
+    const files = lines.get(pid) ?? {}
+    ;(files[file] ??= []).push(text)
+    lines.set(pid, files)
+  }
+  if (isTruncated && lastPid !== undefined) lines.delete(lastPid)
+  const byPid = new Map<number, ProcFiles>()
+  for (const [pid, files] of lines) {
+    const { stat, status, cmdline } = files
+    byPid.set(pid, {
+      ...(stat && { stat: `${stat.join('\n')}\n` }),
+      ...(status && { status: `${status.join('\n')}\n` }),
+      ...(cmdline && { cmdline: cmdline.join('\n').replaceAll('\0', ' ').trim() }),
+    })
+  }
+
+  return { uptime: uptime.join('\n').trim(), byPid }
+}
+
 // ps times: `[[dd-]hh:]mm:ss[.cc]` (etime, and time on Linux) or `mmm:ss.cc` (time on macOS).
 export const parsePsTime = (text: string) => {
   const [days, clock] = text.includes('-') ? text.split('-') : ['0', text]

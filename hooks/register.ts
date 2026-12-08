@@ -5,7 +5,7 @@ import type { AgentEntry, AlertState, History, ModelUse, Origin, OriginCall, Ori
 import { toEntries } from './agents'
 import { historyCapacity, pointOf, pointSpacingMs, pushPoint, shouldRecord } from './history'
 import { EMPTY_ALERTS, markerFor, stepAlerts, worse } from './alerts'
-import { candidatesOf, environHasMark, macListedPids, macMarkedPids, oursOf, rememberMarks, startedFrom, unreadOf } from './detached'
+import { candidatesOf, macListedPids, macMarkedPids, oursOf, rememberMarks, startedFrom, unreadOf } from './detached'
 import type { MarkCache } from './detached'
 import { CALL_TTL_MS, EMPTY_ORIGINS, matchOrigins, UNNAMED_AGENT } from './origin'
 import { pruneModels, withModel } from './models'
@@ -36,7 +36,7 @@ import type { Observed } from './stop'
 import { cycleSort, EMPTY_PANE, isSelected, labelOf, pruneState, toggleCollapsed } from './view'
 import { childPids, linuxEngine, linuxProc, macReading, windowsReading } from './sampler'
 import type { Gathered } from './sampler'
-import { isComplete, parseMacFields, parsePsTable, powerShellSample } from './stats'
+import { isComplete, parseMacFields, parseProcFiles, parsePsTable, powerShellSample, procFilesArgv } from './stats'
 import type { Platform, Proc } from './stats'
 
 const PANE = 'proc-stats'
@@ -63,6 +63,7 @@ const session = atom(SESSION, { id: '', startMs: 0 } as SessionMark)
 // macOS reads environments with one `ps eww` at most this often.
 const MAC_SCAN_MS = 10_000
 const DETACHED_OFF = 'Detached processes are not tracked: the session mark could not be set.'
+const LINUX_DETACHED_OFF = "Detached processes are not tracked on Linux: finding them means reading other processes' environments, which Claude Code now restricts."
 // Long enough to read a process name and its numbers.
 const TOAST_MS = 8000
 const OPEN = { id: PANE, title: 'Processes' }
@@ -99,42 +100,9 @@ const psTable = async ($: EngineInterface, columns: string) => {
   return parsePsTable(stdout)
 }
 
-const readLinuxChild = async ($: EngineInterface, pid: number, uptime: string): Promise<Proc | undefined> => {
-  try {
-    const [status, stat, cmdline] = await Promise.all([
-      $.fs.read(`/proc/${pid}/status`),
-      $.fs.read(`/proc/${pid}/stat`),
-      // Its own failure only costs the arguments: the name from stat stands in.
-      $.fs.read(`/proc/${pid}/cmdline`).catch(() => ''),
-    ])
-
-    return linuxProc(pid, status, stat, cmdline, uptime)
-  } catch {
-    // Ended since the table was read.
-    return undefined
-  }
-}
-
 // What finding detached processes keeps between readings: the session's mark, what is known of
 // each pid's environment, and when macOS last read environments.
 type Finder = { mark: SessionMark; cache: MarkCache; scannedAt: number }
-
-// Linux: the environment of each candidate not read before, once; one that cannot be read is not ours.
-const linuxDetached = async ($: EngineInterface, finder: Finder, rows: string[][], excluded: Set<number>, wallMs: number) => {
-  const candidates = candidatesOf(startedFrom(rows, 2, wallMs), excluded, finder.mark.startMs)
-  const read = await Promise.all(
-    unreadOf(finder.cache, candidates).map(async each => {
-      try {
-        return { ...each, isOurs: environHasMark(await $.fs.read(`/proc/${each.pid}/environ`), finder.mark.id) }
-      } catch {
-        return { ...each, isOurs: false }
-      }
-    }),
-  )
-  finder.cache = rememberMarks(finder.cache, candidates, read)
-
-  return oursOf(finder.cache, candidates)
-}
 
 // macOS: one `ps eww` over the candidates not read before, at most every MAC_SCAN_MS; until it runs they are not shown.
 const macDetached = async ($: EngineInterface, finder: Finder, rows: string[][], excluded: Set<number>, wallMs: number) => {
@@ -161,27 +129,37 @@ const macDetached = async ($: EngineInterface, finder: Finder, rows: string[][],
   return oursOf(finder.cache, candidates)
 }
 
-const readLinux = async ($: EngineInterface, pid: number, finder: Finder | null): Promise<Gathered> => {
-  const [status, stat, uptime] = await Promise.all([
-    $.fs.read(`/proc/${pid}/status`),
-    $.fs.read(`/proc/${pid}/stat`),
-    $.fs.read('/proc/uptime'),
-  ])
-  const engine = linuxEngine(status, stat, uptime)
-  try {
-    const table = await psTable($, 'pid=,ppid=,etime=')
-    const pids = childPids(table, pid)
-    const excluded = new Set([pid, table.selfPid, ...pids])
-    const ours = finder ? await linuxDetached($, finder, table.rows, excluded, await $.clock.now()) : []
-    const [procs, detached] = await Promise.all([
-      Promise.all(pids.map(child => readLinuxChild($, child, uptime))),
-      Promise.all(ours.map(each => readLinuxChild($, each, uptime))),
-    ])
+// The /proc files of these pids, in one grep (procFilesArgv says why). Rejects when /proc/uptime
+// could not be read, so no figure is measured from a missing clock.
+const readProcFiles = async ($: EngineInterface, pids: number[]) => {
+  const { stdout, isStdoutTruncated } = await $.process.run(procFilesArgv(pids))
+  const files = parseProcFiles(stdout, isStdoutTruncated)
+  if (!files.uptime) throw new Error('/proc/uptime could not be read')
 
-    return { engine, children: procs.filter(proc => proc !== undefined), detached: detached.filter(proc => proc !== undefined) }
+  return files
+}
+
+// Without the table, Claude Code's own figures alone. A child whose files are gone has ended since
+// the table was read.
+const readLinux = async ($: EngineInterface, pid: number): Promise<Gathered> => {
+  let pids: number[] | null = null
+  try {
+    pids = childPids(await psTable($, 'pid=,ppid='), pid)
   } catch {
-    return { engine }
+    // Claude Code's own figures below.
   }
+  const { uptime, byPid } = await readProcFiles($, [pid, ...(pids ?? [])])
+  const own = byPid.get(pid)
+  if (!own?.status || !own.stat) throw new Error(`/proc/${pid} could not be read`)
+  const engine = linuxEngine(own.status, own.stat, uptime)
+  if (pids === null) return { engine }
+  const children = pids.flatMap(child => {
+    const files = byPid.get(child)
+
+    return files?.status && files.stat ? [linuxProc(child, files.status, files.stat, files.cmdline ?? '', uptime)] : []
+  })
+
+  return { engine, children }
 }
 
 const readMac = async ($: EngineInterface, pid: number, peakSeenKb: number, finder: Finder | null): Promise<Gathered> => {
@@ -209,7 +187,7 @@ const readProcesses = (
 ): Promise<Gathered> => {
   switch (platform) {
     case 'linux':
-      return readLinux($, pid, finder)
+      return readLinux($, pid)
     case 'mac':
       return readMac($, pid, peakSeenKb, finder)
     case 'windows':
@@ -232,15 +210,6 @@ const signal = async ($: EngineInterface, platform: string, pids: number[], isFo
 
 const toast = ($: EngineInterface, text: string) => $.ui.toast(text, { timeoutMs: TOAST_MS })
 
-// The Linux start of one pid; null once it ended (its stat is gone, or it is a zombie).
-const linuxStart = async ($: EngineInterface, pid: number, uptime: string, wallMs: number) => {
-  try {
-    return linuxObserved(pid, await $.fs.read(`/proc/${pid}/stat`), uptime, wallMs)
-  } catch {
-    return null
-  }
-}
-
 // Which of a stop's targets still run, read per pid outside the tree, since one may have left it
 // (its parent ended); a pid now used by a process started later is not one of them. Null when the
 // liveness could not be read at all.
@@ -249,10 +218,15 @@ const aliveTargets = async ($: EngineInterface, platform: string, stop: StopStat
   try {
     let observed: Observed[]
     if (platform === 'linux') {
-      const uptime = await $.fs.read('/proc/uptime')
+      // A pid whose stat is gone, or a zombie, has ended.
+      const { uptime, byPid } = await readProcFiles($, stop.pids)
       const wallMs = await $.clock.now()
-      const starts = await Promise.all(stop.pids.map(pid => linuxStart($, pid, uptime, wallMs)))
-      observed = starts.filter(seen => seen !== null)
+      observed = stop.pids.flatMap(pid => {
+        const stat = byPid.get(pid)?.stat
+        const seen = stat ? linuxObserved(pid, stat, uptime, wallMs) : null
+
+        return seen ? [seen] : []
+      })
     } else {
       const { stdout } = await $.process.run(
         platform === 'mac'
@@ -432,9 +406,11 @@ const startSampling = async ($: EngineInterface, settings: Settings, mark: Sessi
     const spacingMs = pointSpacingMs(settings.historyMinutes)
     let before: Timed | undefined
     let isBusy = false
-    // Windows finds no detached processes (documented); elsewhere only with the session marked.
-    const finder: Finder | null = mark && platform !== 'windows' ? { mark, cache: new Map(), scannedAt: -Infinity } : null
-    const detachedOff = mark === null && platform !== 'windows' ? { detachedOff: DETACHED_OFF } : {}
+    // macOS alone finds detached processes, with the session marked; Linux says why it does not,
+    // Windows is documented.
+    const finder: Finder | null = mark && platform === 'mac' ? { mark, cache: new Map(), scannedAt: -Infinity } : null
+    const detachedOff =
+      platform === 'linux' ? { detachedOff: LINUX_DETACHED_OFF } : mark === null && platform === 'mac' ? { detachedOff: DETACHED_OFF } : {}
 
     const sample = async () => {
       if (isBusy) return
@@ -507,8 +483,9 @@ const startSampling = async ($: EngineInterface, settings: Settings, mark: Sessi
         }
         $.ui.status(`${marker}${statusLine(snapshot, settings.statusShowChildren)}`)
         before = now
-      } catch {
-        const error = `cannot read process ${pid} on ${platform}`
+      } catch (failure) {
+        const reason = failure instanceof Error ? failure.message : String(failure)
+        const error = `cannot read process ${pid} on ${platform}: ${reason}`
         $.ui.status(`proc-stats: ${error}`)
         await set({ error })
       } finally {

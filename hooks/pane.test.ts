@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import type { AgentRow, Origins, PaneState, StopState } from '../types'
-import { engine, MB, proc, statLine } from './fixtures'
+import { engine, isUnheldProcPath, MB, proc, procDump, procFilesRun, statLine } from './fixtures'
 import { agentCell, commandCell, paneColumns } from './pane'
 import { buildSnapshot } from './snapshot'
 import type { Timed } from './snapshot'
@@ -190,8 +190,9 @@ const startOf = (pid: number) => snapshot.children!.find(row => row.pid === pid)
 const UPTIME = '100000.00 0.00'
 
 // The session around a mounted pane: a mocked clock, a reading the test swaps, every command
-// recorded and answered, toasts recorded, and /proc/<pid>/stat answering for the pids in `running`
-// (pid → start ms); any other stat is missing, as for an ended process.
+// recorded and answered, toasts recorded, and the grep of /proc answering a stat for the pids
+// in `running` (pid → start ms); any other stat is missing, as for an ended process. $.fs.read of
+// /proc/<pid> is refused, as Claude Code refuses it.
 const session = async ($: Engine, on: On) => {
   const clock = mock.clock(on, { now: now.wallMs })
   const world = {
@@ -212,20 +213,24 @@ const session = async ($: Engine, on: On) => {
     return read
   })
   on('state.get', READING_KEY, () => ({ value: { value: world.reading, version: 1 } }))
+  // Ticks since boot that place a start where the reading placed it.
+  const statOf = (pid: number) => {
+    const start = world.running.get(pid)
+    if (start === undefined) return undefined
+    const bootMs = clock.now() - Number(UPTIME.split(' ')[0]) * 1000
+
+    return { stat: statLine(pid, 'S', Math.round(((start - bootMs) / 1000) * 100)) }
+  }
   on('process.run', (_$, e) => {
+    const run = procFilesRun(e.argv)
+    if (run) return { value: { ...answer().value, stdout: procDump(UPTIME, run.pids, statOf) } }
     world.calls.push(e.argv)
 
     return world.exit(e.argv)
   })
   on('fs.read', (_$, e) => {
-    if (e.path === '/proc/uptime') return { value: UPTIME }
-    const pid = Number(/^\/proc\/(\d+)\/stat$/.exec(e.path)?.[1])
-    const start = world.running.get(pid)
-    if (start === undefined) throw new Error(`ENOENT: ${e.path}`)
-    // Ticks since boot that place the start where the reading placed it.
-    const bootMs = clock.now() - Number(UPTIME.split(' ')[0]) * 1000
-
-    return { value: statLine(pid, 'S', Math.round(((start - bootMs) / 1000) * 100)) }
+    if (isUnheldProcPath(e.path)) throw new Error(`proc-stats: $.fs.read(${e.path}) failed: UNHELD`)
+    throw new Error(`ENOENT: ${e.path}`)
   })
   on('ui.toast', (_$, e) => {
     world.toasts.push(e.text)
@@ -455,6 +460,11 @@ test('detached processes: a heading of their own in the tree, none when sorted; 
   reading = { snapshot: { ...snapshot, detachedOff: 'Detached processes are not tracked: the session mark could not be set.' } }
   await ui.press({ key: 'sort' })
   expect(await ui.find({ type: 'Text', text: /Detached processes are not tracked/ })).toBeDefined()
+  // Linux's longer line is drawn whole at 80 columns.
+  const linux = "Detached processes are not tracked on Linux: finding them means reading other processes' environments, which Claude Code now restricts."
+  reading = { snapshot: { ...snapshot, detachedOff: linux } }
+  await ui.press({ key: 'sort' })
+  expect(await ui.find({ type: 'Text', text: new RegExp(`${linux.slice(-40).replace(/[.']/g, '\\$&')}$`) })).toBeDefined()
   await ui.unmount()
 })
 

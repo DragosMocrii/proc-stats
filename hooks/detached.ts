@@ -1,5 +1,6 @@
 // Detached processes: ones this session started that no longer run under Claude Code. Each command
 // the session starts carries PROC_STATS_SESSION=<id> in its environment, and keeps it when it detaches.
+// Found on macOS alone: Claude Code refuses a mod's reads of another process's /proc files on Linux.
 
 import { parsePsTime } from './stats'
 import { START_TOLERANCE_MS } from './view'
@@ -12,9 +13,6 @@ export type Started = { pid: number; startMs: number }
 
 // What is known of a pid: its start, and whether its environment holds the mark.
 export type MarkCache = Map<number, { startMs: number; isOurs: boolean }>
-
-// Linux: /proc/<pid>/environ is NUL-separated `NAME=value` entries.
-export const environHasMark = (environ: string, id: string) => environ.split('\0').includes(markOf(id))
 
 // macOS: `ps eww -o pid=,command= -p …` prints each pid, its command and then its environment, space-separated.
 export const macMarkedPids = (stdout: string, id: string) => {
